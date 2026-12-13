@@ -1,0 +1,435 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#111418">
+<title>X3 drive logger</title>
+<style>
+  :root { color-scheme: dark; --bg:#111418; --panel:#1b2027; --line:#2a313b; --text:#e9edf1; --dim:#8b96a3; --ok:#3fb27f; --warn:#e0a43a; --bad:#e05a4f; --accent:#4c8dff; }
+  * { box-sizing: border-box; }
+  body { margin:0; font:16px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); padding: env(safe-area-inset-top) 12px 24px; }
+  header { display:flex; align-items:center; gap:10px; padding:12px 0; }
+  h1 { font-size:18px; margin:0; flex:1; }
+  #status { font-size:14px; color:var(--dim); }
+  .dot { width:10px; height:10px; border-radius:50%; background:var(--bad); display:inline-block; margin-right:6px; }
+  .dot.on { background:var(--ok); } .dot.busy { background:var(--warn); }
+  button { font:inherit; color:var(--text); background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:14px 16px; min-height:52px; }
+  button.primary { background:var(--accent); border-color:var(--accent); color:#fff; font-weight:600; }
+  button:disabled { opacity:.4; }
+  .row { display:flex; gap:10px; margin:10px 0; }
+  .row > button { flex:1; }
+  #mark { width:100%; min-height:110px; font-size:28px; font-weight:700; background:#2b2140; border-color:#5b3fa0; margin:6px 0 12px; }
+  #mark:active { background:#5b3fa0; }
+  .tiles { display:grid; grid-template-columns: repeat(2, 1fr); gap:8px; }
+  .tile { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px 12px; }
+  .tile .v { font-size:30px; font-weight:650; font-variant-numeric: tabular-nums; }
+  .tile .k { font-size:13px; color:var(--dim); }
+  .tile.big .v { font-size:44px; }
+  .meta { font-size:14px; color:var(--dim); margin:8px 0; font-variant-numeric: tabular-nums; }
+  h2 { font-size:15px; color:var(--dim); font-weight:600; margin:22px 0 8px; }
+  .drive { background:var(--panel); border:1px solid var(--line); border-radius:12px; padding:10px 12px; margin-bottom:8px; }
+  .drive .t { font-weight:600; }
+  .drive .row button { min-height:42px; padding:8px; font-size:14px; }
+  #log { font:12px/1.35 ui-monospace, Menlo, monospace; color:var(--dim); white-space:pre-wrap; max-height:180px; overflow:auto; background:#0b0d10; border-radius:8px; padding:8px; }
+  .note { font-size:13px; color:var(--dim); }
+  .hidden { display:none !important; }
+  a { color:var(--accent); }
+</style>
+</head>
+<body>
+<header>
+  <h1>X3 drive logger</h1>
+  <span id="status"><span class="dot" id="dot"></span><span id="statusText">Not connected</span></span>
+</header>
+
+<div id="unsupported" class="note hidden">This browser can't use Bluetooth. Open this page in Chrome on Android (or Chrome on a laptop).</div>
+
+<div class="row">
+  <button id="connect" class="primary">Connect and start drive</button>
+  <button id="stop" class="hidden">Stop drive</button>
+</div>
+<div class="note" id="pickerNote">Pick <b>IOS-Vlink</b> or <b>Android-Vlink</b> in the list. Engine running. <a href="#" id="showAll">Adapter not listed?</a></div>
+
+<button id="mark" disabled>MARK</button>
+
+<div class="tiles">
+  <div class="tile big"><div class="v" id="v_speed">–</div><div class="k">km/h</div></div>
+  <div class="tile big"><div class="v" id="v_rpm">–</div><div class="k">rpm</div></div>
+  <div class="tile"><div class="v" id="v_coolant">–</div><div class="k">coolant °C</div></div>
+  <div class="tile"><div class="v" id="v_boost">–</div><div class="k">boost kPa (MAP − baro)</div></div>
+  <div class="tile"><div class="v" id="v_load">–</div><div class="k">engine load %</div></div>
+  <div class="tile"><div class="v" id="v_volts">–</div><div class="k">volts</div></div>
+  <div class="tile"><div class="v" id="v_iat">–</div><div class="k">intake air °C</div></div>
+  <div class="tile"><div class="v" id="v_maf">–</div><div class="k">airflow g/s</div></div>
+</div>
+<div class="meta" id="meta">–</div>
+
+<h2>Saved drives</h2>
+<div id="drives"><div class="note">None yet.</div></div>
+
+<h2>Adapter log</h2>
+<div id="log"></div>
+<p class="note">Read only. This page sends only adapter setup commands and mode 01 / 09 requests. It never clears codes or writes to the car. Keep the screen on and this tab in front while driving.</p>
+
+<script>
+"use strict";
+
+// ---------- read-only guard ----------
+const ALLOWED = /^(AT(Z|E0|L0|S0|H0|SP[06]|AT[012]|RV|DPN|I)|01[0-9A-F]{2}|0902)$/;
+function assertReadOnly(cmd) {
+  if (!ALLOWED.test(cmd)) throw new Error("Refused, not read-only: " + cmd);
+}
+
+// ---------- PIDs ----------
+// key: CSV column, pid: mode 01 PID, f: decode from byte array
+const PIDS = [
+  { key: "rpm",        pid: "0C", f: b => (256*b[0] + b[1]) / 4,          fast: true },
+  { key: "speed_kmh",  pid: "0D", f: b => b[0],                            fast: true },
+  { key: "load_pct",   pid: "04", f: b => +(b[0]*100/255).toFixed(1),      fast: true },
+  { key: "map_kpa",    pid: "0B", f: b => b[0],                            fast: true },
+  { key: "maf_gs",     pid: "10", f: b => (256*b[0] + b[1]) / 100 },
+  { key: "coolant_c",  pid: "05", f: b => b[0] - 40 },
+  { key: "iat_c",      pid: "0F", f: b => b[0] - 40 },
+  { key: "pedal_pct",  pid: "49", f: b => +(b[0]*100/255).toFixed(1) },
+  { key: "throttle_pct", pid: "11", f: b => +(b[0]*100/255).toFixed(1) },
+  { key: "rail_kpa",   pid: "23", f: b => 10*(256*b[0] + b[1]) },
+  { key: "egr_cmd_pct",pid: "2C", f: b => +(b[0]*100/255).toFixed(1) },
+  { key: "baro_kpa",   pid: "33", f: b => b[0] },
+  { key: "ecu_v",      pid: "42", f: b => (256*b[0] + b[1]) / 1000 },
+  { key: "ambient_c",  pid: "46", f: b => b[0] - 40 },
+  { key: "oil_c",      pid: "5C", f: b => b[0] - 40 },
+  { key: "fuel_lph",   pid: "5E", f: b => (256*b[0] + b[1]) / 20 },
+  { key: "run_s",      pid: "1F", f: b => 256*b[0] + b[1] },
+];
+const COLUMNS = ["time", "t_s", ...PIDS.map(p => p.key), "adapter_v", "mark"];
+
+// ---------- small helpers ----------
+const $ = id => document.getElementById(id);
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const logLines = [];
+function log(s) {
+  logLines.push(new Date().toLocaleTimeString() + "  " + s);
+  if (logLines.length > 200) logLines.shift();
+  const el = $("log"); el.textContent = logLines.join("\n"); el.scrollTop = el.scrollHeight;
+}
+function setStatus(text, state) {
+  $("statusText").textContent = text;
+  $("dot").className = "dot" + (state ? " " + state : "");
+}
+
+// ---------- storage (IndexedDB: drives + chunks of CSV text) ----------
+let db;
+function openDb() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open("x3-logger", 1);
+    r.onupgradeneeded = () => {
+      const d = r.result;
+      d.createObjectStore("drives", { keyPath: "id" });
+      d.createObjectStore("chunks", { autoIncrement: true }).createIndex("drive", "drive");
+    };
+    r.onsuccess = () => res(db = r.result);
+    r.onerror = () => rej(r.error);
+  });
+}
+function tx(store, mode, fn) {
+  return new Promise((res, rej) => {
+    const t = db.transaction(store, mode); const out = fn(t.objectStore(store));
+    t.oncomplete = () => res(out && out.result !== undefined ? out.result : out);
+    t.onerror = () => rej(t.error);
+  });
+}
+const putDrive = d => tx("drives", "readwrite", s => s.put(d));
+const addChunk = (drive, text) => tx("chunks", "readwrite", s => s.add({ drive, text }));
+const allDrives = () => tx("drives", "readonly", s => s.getAll());
+function driveText(id) {
+  return new Promise((res, rej) => {
+    const parts = [];
+    const t = db.transaction("chunks"); const idx = t.objectStore("chunks").index("drive");
+    idx.openCursor(IDBKeyRange.only(id)).onsuccess = e => { const c = e.target.result; if (c) { parts.push(c.value.text); c.continue(); } };
+    t.oncomplete = () => res(parts.join("")); t.onerror = () => rej(t.error);
+  });
+}
+function deleteDrive(id) {
+  return new Promise((res, rej) => {
+    const t = db.transaction(["drives", "chunks"], "readwrite");
+    t.objectStore("drives").delete(id);
+    t.objectStore("chunks").index("drive").openCursor(IDBKeyRange.only(id)).onsuccess = e => { const c = e.target.result; if (c) { c.delete(); c.continue(); } };
+    t.oncomplete = res; t.onerror = () => rej(t.error);
+  });
+}
+
+// ---------- transports: real BLE and a demo fake ----------
+const enc = new TextEncoder(), dec = new TextDecoder();
+
+class BleTransport {
+  constructor(onData, onDrop) { this.onData = onData; this.onDrop = onDrop; }
+  async pick(all) {
+    const optionalServices = [0x18f0, 0xff12, "e7810a71-73ae-499d-8c15-faa9aef0c3f2"];
+    const opts = all ? { acceptAllDevices: true, optionalServices } : {
+      filters: [{ namePrefix: "IOS-Vlink" }, { namePrefix: "Android-Vlink" }, { namePrefix: "android-vlink" },
+                { namePrefix: "vLink" }, { namePrefix: "V-LINK" }, { services: [0x18f0] }],
+      optionalServices };
+    this.device = await navigator.bluetooth.requestDevice(opts);
+    this.device.addEventListener("gattserverdisconnected", () => this.onDrop());
+    return this.device.name || "adapter";
+  }
+  async open() {
+    const server = await this.device.gatt.connect();
+    let notifyChar, writeChar;
+    try {
+      const svc = await server.getPrimaryService(0x18f0);
+      notifyChar = await svc.getCharacteristic(0x2af0);
+      writeChar = await svc.getCharacteristic(0x2af1);
+    } catch (e) {
+      const svc = await server.getPrimaryService("e7810a71-73ae-499d-8c15-faa9aef0c3f2");
+      notifyChar = writeChar = await svc.getCharacteristic("bef8d6c9-9c21-4c9e-b632-bd58c1009f9f");
+    }
+    notifyChar.addEventListener("characteristicvaluechanged", e => this.onData(dec.decode(e.target.value)));
+    await notifyChar.startNotifications();
+    this.writeChar = writeChar;
+  }
+  async write(s) {
+    const data = enc.encode(s);
+    if (this.writeChar.properties.writeWithoutResponse && this.writeChar.writeValueWithoutResponse) await this.writeChar.writeValueWithoutResponse(data);
+    else await this.writeChar.writeValue(data);
+  }
+  get connected() { return !!(this.device && this.device.gatt.connected); }
+  close() { try { this.device && this.device.gatt.disconnect(); } catch (e) {} }
+}
+
+// Fake adapter for testing the page without the car: open with ?demo
+class DemoTransport {
+  constructor(onData, onDrop) { this.onData = onData; this.onDrop = onDrop; this.t0 = performance.now(); this.connected = false; }
+  async pick() { return "Demo adapter"; }
+  async open() { this.connected = true; }
+  close() { this.connected = false; }
+  async write(s) {
+    const cmd = s.trim(); const t = (performance.now() - this.t0) / 1000;
+    const speed = Math.max(0, Math.min(110, Math.round(t * 4 - 8)));
+    const rpm = speed < 1 ? 700 : 1300 + (speed % 40) * 40;
+    const hex = n => n.toString(16).toUpperCase().padStart(2, "0");
+    const two = v => hex((v >> 8) & 255) + hex(v & 255);
+    const r = {
+      ATZ: "\r\rELM327 v2.3", ATI: "ELM327 v2.3", ATRV: "14.1V", ATDPN: "A6",
+      "0100": "4100983BA013", "0120": "4120A005B011", "0140": "4140FED08400",
+      "010C": "410C" + two(rpm * 4), "010D": "410D" + hex(speed), "0104": "4104" + hex(60 + (speed % 30)),
+      "010B": "410B" + hex(101 + Math.round(speed * 0.8)), "0110": "4110" + two(Math.round((20 + speed) * 100)),
+      "0105": "4105" + hex(Math.min(130, 60 + Math.round(t))), "010F": "410F" + hex(58), "0133": "413365",
+      "0142": "4142" + two(14200), "0146": "41463A", "0149": "4149" + hex(40), "011F": "411F" + two(Math.round(t)),
+      "0123": "4123" + two(4000), "012C": "412C" + hex(30),
+    }[cmd];
+    const out = r !== undefined ? r : (cmd.startsWith("AT") ? "OK" : "NO DATA");
+    setTimeout(() => this.onData(out + "\r\r>"), 25 + Math.random() * 25);
+  }
+}
+
+// ---------- ELM327 conversation ----------
+class Elm {
+  constructor(transportClass) {
+    this.buf = ""; this.waiter = null; this.queue = Promise.resolve();
+    this.transport = new transportClass(d => this.onData(d), () => this.onDrop && this.onDrop());
+  }
+  onData(s) {
+    this.buf += s;
+    if (this.buf.includes(">") && this.waiter) { const w = this.waiter; this.waiter = null; const out = this.buf.replace(/>/g, ""); this.buf = ""; w(out); }
+  }
+  send(cmd, timeout = 2500) {
+    assertReadOnly(cmd);
+    const run = async () => {
+      this.buf = "";
+      const p = new Promise(res => { this.waiter = res; setTimeout(() => { if (this.waiter === res) { this.waiter = null; res(null); } }, timeout); });
+      await this.transport.write(cmd + "\r");
+      const out = await p;
+      return out === null ? null : out.replace(/\r/g, "\n").split("\n").map(x => x.trim()).filter(x => x && x !== cmd).join("\n");
+    };
+    const p = this.queue.then(run, run); this.queue = p.catch(() => {}); return p;
+  }
+}
+
+// Parse "41 0C 0A 9A" (spaces optional) into bytes after the PID
+function parseMode01(resp, pid) {
+  if (!resp) return null;
+  for (const line of resp.split("\n")) {
+    const h = line.replace(/[^0-9A-Fa-f]/g, "").toUpperCase();
+    if (h.startsWith("41" + pid)) {
+      const bytes = []; for (let i = 4; i + 1 < h.length; i += 2) bytes.push(parseInt(h.slice(i, i + 2), 16));
+      return bytes;
+    }
+  }
+  return null;
+}
+function supportedFrom(resp, base) {
+  const b = parseMode01(resp, base); const set = new Set(); if (!b || b.length < 4) return set;
+  for (let i = 0; i < 32; i++) if (b[i >> 3] & (0x80 >> (i & 7))) set.add((parseInt(base, 16) + i + 1).toString(16).toUpperCase().padStart(2, "0"));
+  return set;
+}
+
+// ---------- the drive ----------
+const demo = new URLSearchParams(location.search).has("demo");
+let elm, drive = null, running = false, latest = {}, pending = [], pendingMark = "", marks = 0, wakeLock = null, rows = 0, lastFlush = 0, loopHz = 0;
+
+async function connect(all = false) {
+  if (!demo && !navigator.bluetooth) { $("unsupported").classList.remove("hidden"); return; }
+  elm = new Elm(demo ? DemoTransport : BleTransport);
+  elm.onDrop = () => { if (running) { setStatus("Lost adapter, reconnecting…", "busy"); log("Bluetooth dropped"); reconnect(); } };
+  try {
+    setStatus("Choosing adapter…", "busy");
+    const name = await elm.transport.pick(all);
+    await openAndInit(name);
+    await startDrive(name);
+  } catch (e) { setStatus("Not connected", ""); log("Connect failed: " + e.message); }
+}
+
+let supported = new Set();
+async function openAndInit(name) {
+  setStatus("Connecting to " + name + "…", "busy");
+  await elm.transport.open();
+  log("Connected to " + name);
+  for (const c of ["ATZ", "ATE0", "ATL0", "ATS0", "ATH0", "ATAT1", "ATSP6"]) log(c + " → " + (await elm.send(c, c === "ATZ" ? 4000 : 2000) || "(no reply)").replace(/\n/g, " "));
+  let r = await elm.send("0100", 6000);
+  if (!parseMode01(r, "00")) { log("ATSP6 got no answer, trying auto"); await elm.send("ATSP0"); r = await elm.send("0100", 10000); }
+  if (!parseMode01(r, "00")) throw new Error("Car didn't answer. Is the engine running?");
+  supported = supportedFrom(r, "00");
+  if (supported.has("20")) supported = new Set([...supported, ...supportedFrom(await elm.send("0120", 4000), "20")]);
+  if (supported.has("40")) supported = new Set([...supported, ...supportedFrom(await elm.send("0140", 4000), "40")]);
+  log("Car supports: " + [...supported].sort().join(" "));
+  setStatus("Logging", "on");
+}
+
+async function reconnect() {
+  for (let i = 1; running && i <= 40; i++) {
+    await sleep(3000);
+    try { await openAndInit("adapter"); log("Reconnected"); return; } catch (e) { log("Reconnect " + i + " failed: " + e.message); }
+  }
+}
+
+async function startDrive(name) {
+  const start = new Date();
+  const id = start.toISOString().replace(/[:.]/g, "-");
+  drive = { id, start: start.toISOString(), adapter: name, rows: 0, marks: 0 };
+  rows = 0; marks = 0; latest = {}; pending = [COLUMNS.join(",") + "\n"];
+  await putDrive(drive);
+  running = true;
+  $("connect").classList.add("hidden"); $("stop").classList.remove("hidden"); $("mark").disabled = false; $("pickerNote").classList.add("hidden");
+  keepAwake();
+  log("Drive started");
+  loop(start.getTime());
+}
+
+async function loop(t0) {
+  const fast = PIDS.filter(p => p.fast && supported.has(p.pid));
+  const slow = PIDS.filter(p => !p.fast && supported.has(p.pid));
+  let i = 0, n = 0, tRate = performance.now();
+  while (running) {
+    if (!elm.transport.connected) { await sleep(500); continue; }
+    const batch = [...fast];
+    if (slow.length) batch.push(slow[i % slow.length]);
+    if (i % 20 === 0) batch.push({ key: "adapter_v", cmd: "ATRV", f: s => parseFloat(s) });
+    i++;
+    for (const p of batch) {
+      if (!running) break;
+      try {
+        if (p.cmd) { const s = await elm.send(p.cmd); if (s) latest[p.key] = p.f(s); continue; }
+        const b = parseMode01(await elm.send("01" + p.pid), p.pid);
+        if (b && b.length) latest[p.key] = p.f(b);
+      } catch (e) { log(e.message); }
+    }
+    const now = Date.now();
+    const row = { time: new Date(now).toISOString(), t_s: ((now - t0) / 1000).toFixed(2), ...latest, mark: pendingMark };
+    pendingMark = "";
+    pending.push(COLUMNS.map(c => row[c] ?? "").join(",") + "\n");
+    rows++; n++;
+    if (performance.now() - tRate > 3000) { loopHz = n / ((performance.now() - tRate) / 1000); n = 0; tRate = performance.now(); }
+    show(row);
+    if (now - lastFlush > 5000) await flush();
+  }
+}
+
+async function flush() {
+  lastFlush = Date.now();
+  if (!drive || !pending.length) return;
+  const text = pending.join(""); pending = [];
+  await addChunk(drive.id, text);
+  drive.rows = rows; drive.marks = marks; drive.end = new Date().toISOString();
+  await putDrive(drive);
+}
+
+function show(row) {
+  const set = (id, v, d = 0) => { $(id).textContent = v === undefined || v === "" ? "–" : (+v).toFixed(d); };
+  set("v_speed", latest.speed_kmh); set("v_rpm", latest.rpm); set("v_coolant", latest.coolant_c);
+  set("v_boost", latest.map_kpa !== undefined && latest.baro_kpa !== undefined ? latest.map_kpa - latest.baro_kpa : undefined);
+  set("v_load", latest.load_pct); set("v_volts", latest.adapter_v ?? latest.ecu_v, 1); set("v_iat", latest.iat_c); set("v_maf", latest.maf_gs, 1);
+  $("meta").textContent = `${rows} rows · ${loopHz.toFixed(1)} per second · ${marks} marks · t ${row.t_s}s`;
+}
+
+async function stopDrive() {
+  running = false;
+  await flush();
+  if (elm) elm.transport.close();
+  if (wakeLock) { wakeLock.release().catch(() => {}); wakeLock = null; }
+  log("Drive stopped, " + rows + " rows saved");
+  setStatus("Not connected", "");
+  $("connect").classList.remove("hidden"); $("stop").classList.add("hidden"); $("mark").disabled = true; $("pickerNote").classList.remove("hidden");
+  drive = null;
+  renderDrives();
+}
+
+function mark() {
+  if (!running) return;
+  marks++; pendingMark = "mark " + marks;
+  if (navigator.vibrate) navigator.vibrate(60);
+  $("mark").textContent = "MARK (" + marks + ")";
+  log("Mark " + marks + " at " + (latest.speed_kmh ?? "?") + " km/h");
+}
+
+async function keepAwake() {
+  try { if ("wakeLock" in navigator) { wakeLock = await navigator.wakeLock.request("screen"); } } catch (e) { log("Screen may sleep: " + e.message); }
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible" && running) keepAwake();
+  if (document.visibilityState === "hidden" && running) flush();
+});
+
+// ---------- saved drives ----------
+function fileName(d) { const s = new Date(d.start); const p = n => String(n).padStart(2, "0"); return `${s.getFullYear()}-${p(s.getMonth()+1)}-${p(s.getDate())}-${p(s.getHours())}${p(s.getMinutes())}-drive.csv`; }
+async function renderDrives() {
+  const list = (await allDrives()).sort((a, b) => b.start.localeCompare(a.start));
+  const el = $("drives"); el.innerHTML = "";
+  if (!list.length) { el.innerHTML = '<div class="note">None yet.</div>'; return; }
+  for (const d of list) {
+    const mins = d.end ? Math.round((new Date(d.end) - new Date(d.start)) / 60000) : 0;
+    const box = document.createElement("div"); box.className = "drive";
+    box.innerHTML = `<div class="t">${new Date(d.start).toLocaleString()}</div><div class="note">${mins} min · ${d.rows} rows · ${d.marks} marks</div>
+      <div class="row"><button data-a="share">Share</button><button data-a="save">Download</button><button data-a="del">Delete</button></div>`;
+    box.querySelector('[data-a="share"]').onclick = () => exportDrive(d, true);
+    box.querySelector('[data-a="save"]').onclick = () => exportDrive(d, false);
+    const del = box.querySelector('[data-a="del"]');
+    del.onclick = async () => {
+      if (del.dataset.armed) { await deleteDrive(d.id); renderDrives(); return; }
+      del.dataset.armed = "1"; del.textContent = "Tap again"; setTimeout(() => { delete del.dataset.armed; del.textContent = "Delete"; }, 3000);
+    };
+    el.appendChild(box);
+  }
+}
+async function exportDrive(d, share) {
+  if (drive && drive.id === d.id) await flush();
+  const file = new File([await driveText(d.id)], fileName(d), { type: "text/csv" });
+  if (share && navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: file.name }); return; } catch (e) { if (e.name === "AbortError") return; }
+  }
+  const a = document.createElement("a"); a.href = URL.createObjectURL(file); a.download = file.name; a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
+}
+
+// ---------- wire up ----------
+$("connect").onclick = () => connect(false);
+$("showAll").onclick = e => { e.preventDefault(); connect(true); };
+$("stop").onclick = stopDrive;
+$("mark").onclick = mark;
+if (demo) { $("connect").textContent = "Start demo drive"; log("Demo mode: fake adapter, no Bluetooth"); }
+else if (!navigator.bluetooth) $("unsupported").classList.remove("hidden");
+openDb().then(renderDrives).catch(e => log("Storage unavailable: " + e.message));
+</script>
+</body>
+</html>
