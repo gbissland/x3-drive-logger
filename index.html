@@ -49,7 +49,8 @@
   <button id="connect" class="primary">Connect and start drive</button>
   <button id="stop" class="hidden">Stop drive</button>
 </div>
-<div class="note" id="pickerNote">Pick <b>IOS-Vlink</b> or <b>Android-Vlink</b> in the list. Engine running. <a href="#" id="showAll">Adapter not listed?</a></div>
+<div class="note" id="pickerNote">Don't pair the adapter in phone settings. Tap the button, then pick <b>IOS-Vlink</b> in the list Chrome shows. Engine running. <a href="#" id="showAll">Adapter not listed?</a></div>
+<div id="err" class="note hidden" style="color:#ffb4ab;background:#3a1d1b;border-radius:10px;padding:10px 12px;margin:8px 0"></div>
 
 <button id="mark" disabled>MARK</button>
 
@@ -112,6 +113,15 @@ function log(s) {
   logLines.push(new Date().toLocaleTimeString() + "  " + s);
   if (logLines.length > 200) logLines.shift();
   const el = $("log"); el.textContent = logLines.join("\n"); el.scrollTop = el.scrollHeight;
+}
+function showError(e) {
+  const m = (e && e.message) || String(e); let hint = m;
+  if (/cancel/i.test(m)) hint = "No adapter picked. Tap Connect again and choose IOS-Vlink. If the list stays empty: phone Bluetooth on, Location on, and Chrome allowed to find Nearby devices (Settings > Apps > Chrome > Permissions).";
+  else if (/not available|adapter not available/i.test(m)) hint = "Phone Bluetooth is off, or Chrome isn't allowed to use it. Turn Bluetooth on and allow Nearby devices for Chrome.";
+  else if (/globally disabled|not supported|undefined/i.test(m) || !navigator.bluetooth) hint = "This browser can't use Bluetooth. Open the page in the Chrome app itself, not inside another app.";
+  else if (/GATT|connect|Network/i.test(m)) hint = "Found the adapter but couldn't connect. Unpair Android-Vlink in phone Bluetooth settings, make sure the laptop isn't connected, then try again. (" + m + ")";
+  else if (/answer|engine/i.test(m)) hint = m;
+  $("err").textContent = hint; $("err").classList.remove("hidden"); log("Error: " + m);
 }
 function setStatus(text, state) {
   $("statusText").textContent = text;
@@ -270,7 +280,8 @@ const demo = new URLSearchParams(location.search).has("demo");
 let elm, drive = null, running = false, latest = {}, pending = [], pendingMark = "", marks = 0, wakeLock = null, rows = 0, lastFlush = 0, loopHz = 0;
 
 async function connect(all = false) {
-  if (!demo && !navigator.bluetooth) { $("unsupported").classList.remove("hidden"); return; }
+  $("err").classList.add("hidden");
+  if (!demo && !navigator.bluetooth) { showError(new Error("not supported")); return; }
   elm = new Elm(demo ? DemoTransport : BleTransport);
   elm.onDrop = () => { if (running) { setStatus("Lost adapter, reconnecting…", "busy"); log("Bluetooth dropped"); reconnect(); } };
   try {
@@ -278,7 +289,7 @@ async function connect(all = false) {
     const name = await elm.transport.pick(all);
     await openAndInit(name);
     await startDrive(name);
-  } catch (e) { setStatus("Not connected", ""); log("Connect failed: " + e.message); }
+  } catch (e) { setStatus("Not connected", ""); showError(e); try { elm.transport.close(); } catch (x) {} }
 }
 
 let supported = new Set();
